@@ -828,25 +828,67 @@ local function executeKillScript()
     end
 end
 
+-- Spatial Grid Query (workspace:GetPartBoundsInRadius) -> O(nearby parts) instead of O(entire workspace)
+local rangeOverlapParams = OverlapParams.new()
+rangeOverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+rangeOverlapParams.MaxParts = 150
+
 local function getNPCsInRange(radius)
     local results = {}
     local chr = LocalPlayer.Character
     local root = chr and chr:FindFirstChild("HumanoidRootPart")
     if not root then return results end
 
-    local origin = root.Position
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Humanoid") and d.Health > 0 and d.Parent then
-            local npcRoot = d.Parent:FindFirstChild("HumanoidRootPart") or d.Parent.PrimaryPart
-            if npcRoot and not Players:GetPlayerFromCharacter(d.Parent) then
-                local dist = (npcRoot.Position - origin).Magnitude
-                if dist <= radius then
-                    table.insert(results, d)
+    rangeOverlapParams.FilterDescendantsInstances = { chr, vars.killRangePart }
+    local parts = workspace:GetPartBoundsInRadius(root.Position, radius, rangeOverlapParams)
+    local seenModels = {}
+
+    for _, part in ipairs(parts) do
+        local model = part.Parent
+        if model and not seenModels[model] then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if not hum and model.Parent and model.Parent:IsA("Model") then
+                model = model.Parent
+                hum = model:FindFirstChildOfClass("Humanoid")
+            end
+            if hum and hum.Health > 0 and not seenModels[model] then
+                seenModels[model] = true
+                if not Players:GetPlayerFromCharacter(model) then
+                    table.insert(results, hum)
                 end
             end
         end
     end
     return results
+end
+
+local function hasNPCInRange(radius)
+    local chr = LocalPlayer.Character
+    local root = chr and chr:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+
+    rangeOverlapParams.FilterDescendantsInstances = { chr, vars.killRangePart }
+    local parts = workspace:GetPartBoundsInRadius(root.Position, radius, rangeOverlapParams)
+    local checkedModels = {}
+
+    for _, part in ipairs(parts) do
+        local model = part.Parent
+        if model and not checkedModels[model] then
+            checkedModels[model] = true
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if not hum and model.Parent and model.Parent:IsA("Model") then
+                model = model.Parent
+                if not checkedModels[model] then
+                    checkedModels[model] = true
+                    hum = model:FindFirstChildOfClass("Humanoid")
+                end
+            end
+            if hum and hum.Health > 0 and not Players:GetPlayerFromCharacter(model) then
+                return true -- Early exit on very first NPC found!
+            end
+        end
+    end
+    return false
 end
 
 local function executeKillNPCInRange()
@@ -862,6 +904,9 @@ KillRangeShortcutBtn.MouseButton1Click:Connect(function()
     executeKillNPCInRange()
 end)
 
+local lastDiscRadius = -1
+local lastHasNPCState = nil
+
 local function createOrGetKillRangePart()
     if vars.killRangePart and vars.killRangePart.Parent then
         return vars.killRangePart
@@ -869,16 +914,19 @@ local function createOrGetKillRangePart()
     local p = Instance.new("Part")
     p.Name = "_NPCKillRangeDisc"
     p.Shape = Enum.PartType.Cylinder
-    p.Material = Enum.Material.ForceField
-    p.Transparency = 0.55
-    p.Color = Color3.fromRGB(231, 76, 60) -- Red by default (no NPC in range)
+    -- SmoothPlastic + Transparency 0.72 avoids heavy mobile ForceField shader passes while looking identical
+    p.Material = Enum.Material.SmoothPlastic
+    p.Transparency = 0.72
+    p.Color = Color3.fromRGB(231, 76, 60)
     p.Anchored = true
     p.CanCollide = false
     p.CanTouch = false
     p.CanQuery = false
     p.CastShadow = false
     local diameter = vars.killRangeRadius * 2
-    p.Size = Vector3.new(0.25, diameter, diameter)
+    p.Size = Vector3.new(0.2, diameter, diameter)
+    lastDiscRadius = vars.killRangeRadius
+    lastHasNPCState = false
     p.Parent = workspace
     vars.killRangePart = p
     return p
@@ -888,40 +936,48 @@ local function destroyKillRangePart()
     if vars.killRangePart then
         pcall(function() vars.killRangePart:Destroy() end)
         vars.killRangePart = nil
+        lastDiscRadius = -1
+        lastHasNPCState = nil
     end
 end
 
--- Heartbeat updater for ForceField Disc position & Green/Red NPC detection
-TrackConn(RunService.Heartbeat:Connect(function()
-    if vars.killRangeEnabled then
-        local chr = LocalPlayer.Character
-        local root = chr and chr:FindFirstChild("HumanoidRootPart")
-        local hum = chr and chr:FindFirstChildOfClass("Humanoid")
-        if root and hum then
-            local disc = createOrGetKillRangePart()
+-- 1. RenderStepped: Ultra-lightweight CFrame follow only (no workspace queries!)
+TrackConn(RunService.RenderStepped:Connect(function()
+    if not vars.killRangeEnabled then return end
+    local chr = LocalPlayer.Character
+    local root = chr and chr:FindFirstChild("HumanoidRootPart")
+    local hum = chr and chr:FindFirstChildOfClass("Humanoid")
+    if root and hum then
+        local disc = createOrGetKillRangePart()
+        if lastDiscRadius ~= vars.killRangeRadius then
             local diameter = vars.killRangeRadius * 2
-            disc.Size = Vector3.new(0.25, diameter, diameter)
-            -- Calculate exact ground/foot offset beneath the player's legs
-            local footOffset = (hum.HipHeight + (root.Size.Y * 0.5))
-            local footPos = root.Position - Vector3.new(0, footOffset - 0.1, 0)
-            -- Cylinder's X axis is its height, so rotate Z by 90 degrees to lay flat horizontally
-            disc.CFrame = CFrame.new(footPos) * CFrame.Angles(0, 0, math.rad(90))
-
-            local npcs = getNPCsInRange(vars.killRangeRadius)
-            if #npcs > 0 then
-                disc.Color = Color3.fromRGB(46, 204, 113) -- Green: NPC in range
-                KillRangeShortcutBtn.BackgroundColor3 = Theme.Success
-            else
-                disc.Color = Color3.fromRGB(231, 76, 60) -- Red: No NPC in range
-                KillRangeShortcutBtn.BackgroundColor3 = Theme.Danger
-            end
+            disc.Size = Vector3.new(0.2, diameter, diameter)
+            lastDiscRadius = vars.killRangeRadius
         end
-    else
-        if vars.killRangePart then
-            destroyKillRangePart()
-        end
+        local footOffset = (hum.HipHeight + (root.Size.Y * 0.5))
+        local footPos = root.Position - Vector3.new(0, footOffset - 0.1, 0)
+        disc.CFrame = CFrame.new(footPos) * CFrame.Angles(0, 0, math.rad(90))
     end
 end))
+
+-- 2. Throttled Spatial Check (~8 times/sec instead of 60 times/sec)
+task.spawn(function()
+    while getgenv().UniversalScriptExecuted do
+        if vars.killRangeEnabled then
+            local found = hasNPCInRange(vars.killRangeRadius)
+            if found ~= lastHasNPCState then
+                lastHasNPCState = found
+                if vars.killRangePart then
+                    vars.killRangePart.Color = found and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(231, 76, 60)
+                end
+                KillRangeShortcutBtn.BackgroundColor3 = found and Theme.Success or Theme.Danger
+            end
+        elseif vars.killRangePart then
+            destroyKillRangePart()
+        end
+        task.wait(0.12)
+    end
+end)
 
 -- B. Auto Attack & Weapon Selector
 local connectchar = {
